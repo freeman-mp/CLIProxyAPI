@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
+	log "github.com/sirupsen/logrus"
 )
 
 const requestScopedNotFoundMessage = "Item with id 'rs_0b5f3eb6f51f175c0169ca74e4a85881998539920821603a74' not found. Items are not persisted when `store` is set to false. Try again with `store` set to true, or remove this item from your input."
@@ -479,6 +482,53 @@ func TestManagerExecuteStream_ModelSupportBadRequestFallsBackAndSuspendsAuth(t *
 	}
 	if state.NextRetryAfter.IsZero() {
 		t.Fatalf("expected bad auth model state cooldown to be set")
+	}
+}
+
+func TestLogRequestFailoverContext(t *testing.T) {
+	var buf bytes.Buffer
+	originalOutput := log.StandardLogger().Out
+	originalLevel := log.GetLevel()
+	log.SetOutput(&buf)
+	log.SetLevel(log.InfoLevel)
+	t.Cleanup(func() {
+		log.SetOutput(originalOutput)
+		log.SetLevel(originalLevel)
+	})
+
+	retryAfter := time.Second
+	fromAuth := &Auth{ID: "aa-bad-auth", Provider: "codex"}
+	toAuth := &Auth{ID: "bb-good-auth", Provider: "codex"}
+	failure := newRequestFailoverContext(fromAuth, "codex", "gpt-5.5", "gpt-5.5", Result{
+		AuthID:     fromAuth.ID,
+		Provider:   "codex",
+		Model:      "gpt-5.5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error: &Error{
+			HTTPStatus: http.StatusTooManyRequests,
+			Message:    "Selected model is at capacity. Authorization: Bearer secret-token",
+		},
+	})
+
+	logRequestFailover(log.NewEntry(log.StandardLogger()), failure, toAuth, "codex")
+
+	logs := buf.String()
+	for _, want := range []string{
+		"request failover: retrying with another auth",
+		"from_auth=aa-bad-auth",
+		"to_auth=bb-good-auth",
+		"status_code=429",
+		"Selected model is at capacity",
+		"retry_after=1s",
+		"Bearer ***REDACTED***",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("failover log missing %q in:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "secret-token") {
+		t.Fatalf("failover log leaked bearer token:\n%s", logs)
 	}
 }
 

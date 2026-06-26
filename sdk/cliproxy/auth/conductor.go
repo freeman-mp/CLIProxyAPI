@@ -172,6 +172,18 @@ type Result struct {
 	Error *Error
 }
 
+type requestFailoverContext struct {
+	FromAuthID    string
+	FromAuthIndex string
+	FromProvider  string
+	RouteModel    string
+	ResultModel   string
+	UpstreamModel string
+	StatusCode    int
+	ErrorMessage  string
+	RetryAfter    string
+}
+
 // Selector chooses an auth candidate for execution.
 type Selector interface {
 	Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error)
@@ -2476,6 +2488,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	tried := make(map[string]struct{})
 	attempted := make(map[string]struct{})
 	var lastErr error
+	var lastFailure *requestFailoverContext
 	for {
 		if !homeMode && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
@@ -2496,6 +2509,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		}
 
 		entry := logEntryWithRequestID(ctx)
+		logRequestFailover(entry, lastFailure, auth, provider)
+		lastFailure = nil
 		debugLogAuthSelection(entry, auth, provider, req.Model)
 		publishSelectedAuthMetadata(opts.Metadata, auth.ID)
 
@@ -2520,6 +2535,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				result.Error.HTTPStatus = se.StatusCode()
 			}
 			m.MarkResult(execCtx, result)
+			lastFailure = newRequestFailoverContext(auth, provider, routeModel, "", result)
 			lastErr = errPrepare
 			continue
 		}
@@ -2544,6 +2560,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					result.RetryAfter = ra
 				}
 				m.MarkResult(execCtx, result)
+				lastFailure = newRequestFailoverContext(auth, provider, routeModel, upstreamModel, result)
 				if isRequestInvalidError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}
@@ -2578,6 +2595,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	tried := make(map[string]struct{})
 	attempted := make(map[string]struct{})
 	var lastErr error
+	var lastFailure *requestFailoverContext
 	for {
 		if !homeMode && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
@@ -2598,6 +2616,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		}
 
 		entry := logEntryWithRequestID(ctx)
+		logRequestFailover(entry, lastFailure, auth, provider)
+		lastFailure = nil
 		debugLogAuthSelection(entry, auth, provider, req.Model)
 		publishSelectedAuthMetadata(opts.Metadata, auth.ID)
 
@@ -2622,6 +2642,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				result.Error.HTTPStatus = se.StatusCode()
 			}
 			m.MarkResult(execCtx, result)
+			lastFailure = newRequestFailoverContext(auth, provider, routeModel, "", result)
 			lastErr = errPrepare
 			continue
 		}
@@ -2646,6 +2667,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					result.RetryAfter = ra
 				}
 				m.MarkResult(execCtx, result)
+				lastFailure = newRequestFailoverContext(auth, provider, routeModel, upstreamModel, result)
 				if isRequestInvalidError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}
@@ -2680,6 +2702,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	tried := make(map[string]struct{})
 	attempted := make(map[string]struct{})
 	var lastErr error
+	var lastFailure *requestFailoverContext
 	for {
 		if !homeMode && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
@@ -2700,6 +2723,8 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 
 		entry := logEntryWithRequestID(ctx)
+		logRequestFailover(entry, lastFailure, auth, provider)
+		lastFailure = nil
 		debugLogAuthSelection(entry, auth, provider, req.Model)
 		publishSelectedAuthMetadata(opts.Metadata, auth.ID)
 
@@ -2722,6 +2747,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				result.Error.HTTPStatus = se.StatusCode()
 			}
 			m.MarkResult(execCtx, result)
+			lastFailure = newRequestFailoverContext(auth, provider, routeModel, "", result)
 			lastErr = errPrepare
 			continue
 		}
@@ -2734,6 +2760,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			if isRequestInvalidError(errStream) {
 				return nil, errStream
 			}
+			lastFailure = newRequestFailoverContextFromError(auth, provider, routeModel, "", errStream)
 			lastErr = errStream
 			if homeMode {
 				homeAuthCount++
@@ -5687,6 +5714,144 @@ func debugLogAuthSelection(entry *log.Entry, auth *Auth, provider string, model 
 		ident := formatOauthIdentity(auth, provider, accountInfo)
 		entry.Debugf("Use OAuth %s for model %s%s", ident, model, suffix)
 	}
+}
+
+func newRequestFailoverContext(auth *Auth, provider, routeModel, upstreamModel string, result Result) *requestFailoverContext {
+	if auth == nil || result.Success {
+		return nil
+	}
+	auth.EnsureIndex()
+	return &requestFailoverContext{
+		FromAuthID:    strings.TrimSpace(auth.ID),
+		FromAuthIndex: strings.TrimSpace(auth.Index),
+		FromProvider:  strings.TrimSpace(provider),
+		RouteModel:    strings.TrimSpace(routeModel),
+		ResultModel:   strings.TrimSpace(result.Model),
+		UpstreamModel: strings.TrimSpace(upstreamModel),
+		StatusCode:    statusCodeFromResult(result.Error),
+		ErrorMessage:  sanitizeFailoverError(errorMessageFromResult(result.Error)),
+		RetryAfter:    formatRetryAfter(result.RetryAfter),
+	}
+}
+
+func newRequestFailoverContextFromError(auth *Auth, provider, routeModel, upstreamModel string, err error) *requestFailoverContext {
+	if auth == nil || err == nil {
+		return nil
+	}
+	rerr := &Error{Message: err.Error()}
+	if se, ok := errors.AsType[cliproxyexecutor.StatusError](err); ok && se != nil {
+		rerr.HTTPStatus = se.StatusCode()
+	}
+	return newRequestFailoverContext(auth, provider, routeModel, upstreamModel, Result{
+		AuthID:     auth.ID,
+		Provider:   provider,
+		Model:      routeModel,
+		Success:    false,
+		Error:      rerr,
+		RetryAfter: retryAfterFromError(err),
+	})
+}
+
+func logRequestFailover(entry *log.Entry, failure *requestFailoverContext, nextAuth *Auth, nextProvider string) {
+	if failure == nil || entry == nil || nextAuth == nil {
+		return
+	}
+	nextAuth.EnsureIndex()
+	fields := log.Fields{
+		"from_auth":       failure.FromAuthID,
+		"from_auth_index": failure.FromAuthIndex,
+		"from_provider":   failure.FromProvider,
+		"to_auth":         strings.TrimSpace(nextAuth.ID),
+		"to_auth_index":   strings.TrimSpace(nextAuth.Index),
+		"to_provider":     strings.TrimSpace(nextProvider),
+		"model":           failure.RouteModel,
+		"status_code":     failure.StatusCode,
+		"error":           failure.ErrorMessage,
+	}
+	if failure.ResultModel != "" && failure.ResultModel != failure.RouteModel {
+		fields["result_model"] = failure.ResultModel
+	}
+	if failure.UpstreamModel != "" && failure.UpstreamModel != failure.RouteModel {
+		fields["upstream_model"] = failure.UpstreamModel
+	}
+	if failure.RetryAfter != "" {
+		fields["retry_after"] = failure.RetryAfter
+	}
+	entry.WithFields(fields).Info("request failover: retrying with another auth")
+}
+
+func errorMessageFromResult(err *Error) string {
+	if err == nil {
+		return ""
+	}
+	return strings.TrimSpace(err.Error())
+}
+
+func formatRetryAfter(retryAfter *time.Duration) string {
+	if retryAfter == nil {
+		return ""
+	}
+	return retryAfter.String()
+}
+
+func sanitizeFailoverError(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return ""
+	}
+	msg = redactBearerToken(msg)
+	msg = redactOpenAIStyleKeys(msg)
+	msg = truncateForLog(msg, 700)
+	return msg
+}
+
+func redactOpenAIStyleKeys(msg string) string {
+	const minSecretLength = 16
+	parts := strings.Fields(msg)
+	for _, part := range parts {
+		trimmed := strings.Trim(part, "\"',;()[]{}")
+		if len(trimmed) < minSecretLength {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "sk-") || strings.HasPrefix(trimmed, "sess-") {
+			msg = strings.ReplaceAll(msg, trimmed, "***REDACTED***")
+		}
+	}
+	return msg
+}
+
+func redactBearerToken(msg string) string {
+	const marker = "Bearer "
+	var out strings.Builder
+	for {
+		idx := strings.Index(msg, marker)
+		if idx < 0 {
+			out.WriteString(msg)
+			return out.String()
+		}
+		out.WriteString(msg[:idx+len(marker)])
+		start := idx + len(marker)
+		end := start
+		for end < len(msg) {
+			switch msg[end] {
+			case ' ', '\t', '\r', '\n', '"', '\'':
+				goto replace
+			default:
+				end++
+			}
+		}
+	replace:
+		out.WriteString("***REDACTED***")
+		msg = msg[end:]
+	}
+}
+
+func truncateForLog(value string, limit int) string {
+	value = strings.TrimSpace(value)
+	if limit <= 0 || len(value) <= limit {
+		return value
+	}
+	return value[:limit] + "...(truncated)"
 }
 
 func formatOauthIdentity(auth *Auth, provider string, accountInfo string) string {

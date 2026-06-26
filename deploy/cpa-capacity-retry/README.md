@@ -9,7 +9,7 @@ Current production host:
 - EC2: `ubuntu@3.236.214.203`
 - Compose dir: `/opt/cli-proxy-api`
 - Current image: `eceasy/cli-proxy-api:v7.0.2`
-- Candidate image: `ghcr.io/freeman-mp/cliproxyapi:capacity-retry-v7.2.41-<short-sha>`
+- Candidate image: `ghcr.io/freeman-mp/cliproxyapi:v7.2.41-<short-sha>`
 
 Do not apply these changes until the upgrade is approved.
 
@@ -21,7 +21,7 @@ Replace only the `cli-proxy-api` image line:
  services:
    cli-proxy-api:
 -    image: eceasy/cli-proxy-api:v7.0.2
-+    image: ghcr.io/freeman-mp/cliproxyapi:capacity-retry-v7.2.41-<short-sha>
++    image: ghcr.io/freeman-mp/cliproxyapi:v7.2.41-<short-sha>
 ```
 
 Keep the existing volumes, ports, restart policy, and external
@@ -66,7 +66,7 @@ ssh -i ~/.ssh/id_rsa ubuntu@3.236.214.203
 cd /opt/cli-proxy-api
 
 # Either restore the timestamped backups created during upgrade, or minimally:
-sed -i 's#ghcr.io/freeman-mp/cliproxyapi:capacity-retry-v7.2.41-[^[:space:]]*#eceasy/cli-proxy-api:v7.0.2#' docker-compose.yml
+sed -i 's#ghcr.io/freeman-mp/cliproxyapi:v7.2.41-[^[:space:]]*#eceasy/cli-proxy-api:v7.0.2#' docker-compose.yml
 
 # Remove the added retry keys from config.yaml if not restoring a backup:
 # request-retry, max-retry-interval, max-retry-credentials, streaming.bootstrap-retries
